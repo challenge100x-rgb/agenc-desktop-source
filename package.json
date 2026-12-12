@@ -1,0 +1,10 @@
+{
+  "name": "agenc-find-in-chat-claim",
+  "private": true,
+  "type": "module",
+  "description": "Register, claim and submit the AgenC task 'Add Find in chat to AgenC Desktop' from your own wallet.",
+  "dependencies": {
+    "@tetsuo-ai/marketplace-sdk": "0.14.0",
+    "@solana/kit": "6.10.0"
+  }
+}
