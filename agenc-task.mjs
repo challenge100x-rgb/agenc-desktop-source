@@ -4,6 +4,8 @@
 //   node agenc-task.mjs status cmdk            read-only: wallet, balance, agent, task
 //   node agenc-task.mjs claim cmdk             register the agent if needed, then claim the task
 //   node agenc-task.mjs submit cmdk result.md  submit the result's sha256 as the delivery proof
+//   node agenc-task.mjs auto-accept cmdk       after the buyer's review time ends with no answer,
+//                                              accept your own delivery and collect the reward
 //
 // Task names: findchat, cmdk, limit (see TASKS below).
 // Every transaction shows what it does and waits for you to type "yes".
@@ -22,6 +24,11 @@ import { address, createKeyPairSignerFromBytes, createSolanaRpc } from "@solana/
 import {
   createMarketplaceClient,
   findAgentPda,
+  findClaimPda,
+  findTaskSubmissionPda,
+  getTaskClaimDecoder,
+  getTaskSubmissionDecoder,
+  SubmissionStatus,
   findTaskJobSpecPda,
   getTaskJobSpecDecoder,
   findProtocolConfigPda,
@@ -160,6 +167,83 @@ export async function submitResult({ client, signer, agentPda, resultBytes, task
   return { signature, hashHex };
 }
 
+const when = (secs) => {
+  const d = new Date(Number(secs) * 1000);
+  return `${d.toLocaleString()} your time (${d.toISOString()})`;
+};
+
+/** Read your claim and delivery on the task, to see where the buyer's review stands. */
+export async function readDelivery({ readAccount, task, agentPda }) {
+  const [claimPda] = await findClaimPda({ task, bidder: agentPda });
+  const claimData = await readAccount(claimPda);
+  if (claimData === null) return { claimPda, claim: null, submission: null };
+  const claim = getTaskClaimDecoder().decode(claimData);
+  const [submissionPda] = await findTaskSubmissionPda({ claim: claimPda });
+  const submissionData = await readAccount(submissionPda);
+  const submission = submissionData === null ? null : getTaskSubmissionDecoder().decode(submissionData);
+  return { claimPda, claim, submissionPda, submission };
+}
+
+/** One line on the delivery: waiting for review, accepted, turned down, or nothing open. */
+export function describeDelivery({ claim, submission }, now = Date.now() / 1000) {
+  if (claim === null) return "No open claim of yours on this task. It may already be paid out and closed; check your wallet history.";
+  if (submission === null) return "Claimed, but no delivery submitted yet.";
+  const deadline = Number(submission.reviewDeadlineAt);
+  switch (submission.status) {
+    case SubmissionStatus.Submitted:
+      return now <= deadline
+        ? `Delivered; the buyer can review until ${when(deadline)}.`
+        : `Delivered; the buyer's review time ended ${when(deadline)} with no answer. You can run auto-accept now.`;
+    case SubmissionStatus.Accepted:
+      return `Accepted ${when(submission.acceptedAt)}; the reward should be in your wallet.`;
+    case SubmissionStatus.Rejected:
+      return `Turned down by the buyer ${when(submission.rejectedAt)}. Look at the task on agenc.ag for a dispute option.`;
+    default:
+      return `Delivery status: ${SubmissionStatus[submission.status]}.`;
+  }
+}
+
+/**
+ * After the buyer's review time ends with no answer, anyone may settle the task
+ * (the program calls it auto_accept_task_result); this sends it from your own wallet,
+ * so the reward and your claim deposit go to your wallet.
+ */
+export async function autoAcceptResult({ client, signer, agentPda, taskData, expected, readAccount, confirm, log = console.log, now = Date.now() / 1000 }) {
+  const task = expected.task;
+  const delivery = await readDelivery({ readAccount, task, agentPda });
+  log(describeDelivery(delivery, now));
+  const { claim, submission } = delivery;
+  if (claim === null || submission === null) throw new Error("nothing to collect on this task");
+  if (submission.status !== SubmissionStatus.Submitted) throw new Error("the buyer already answered; nothing to collect with this command");
+  // A minute's margin, because the chain's clock can trail your computer's.
+  if (now <= Number(submission.reviewDeadlineAt) + 60) {
+    throw new Error(`the buyer's review time is not over yet; run this after ${when(Number(submission.reviewDeadlineAt) + 60)}`);
+  }
+  if (taskData.rewardMint?.__option === "Some") throw new Error("this task pays in a token; this script handles SOL rewards only");
+  const [configPda] = await findProtocolConfigPda();
+  const configData = await readAccount(configPda);
+  if (configData === null) throw new Error("AgenC protocol config not found on this RPC");
+  const config = getProtocolConfigDecoder().decode(configData);
+  const input = {
+    task,
+    worker: agentPda,
+    treasury: config.treasury,
+    creator: taskData.creator,
+    workerAuthority: signer.address,
+    authority: signer,
+  };
+  if (taskData.operatorFeeBps > 0) input.operator = taskData.operator;
+  if (taskData.referrerFeeBps > 0) input.referrer = taskData.referrer;
+  if (taskData.dependsOn?.__option === "Some") input.dependencyParent = taskData.dependsOn.value;
+  log(`\nAccept your own delivery on task ${task} after the buyer's review time ended.`);
+  log(`Reward ${sol(taskData.rewardAmount)} minus the protocol fee goes to ${signer.address}, with your claim deposit back.`);
+  log("This costs only the network fee (about 0.00001 SOL).");
+  if (!(await confirm("Collect the reward?"))) throw new Error("stopped before collecting");
+  const { signature } = await client.autoAcceptTaskResult(input);
+  log(`Collected. Transaction: ${signature}`);
+  return signature;
+}
+
 /** Make a new Solana keypair file (64 numbers, like solana-keygen) readable only by you. */
 export function makeWallet(path) {
   if (existsSync(path)) throw new Error(`${path} already exists; not overwriting it`);
@@ -182,8 +266,8 @@ function loadKeypair(path) {
 
 async function main() {
   const [command, name, file] = process.argv.slice(2);
-  const usage = "usage: node agenc-task.mjs wallet | status <task> | claim <task> | submit <task> result.md\n  tasks: " + Object.keys(TASKS).join(", ");
-  if (!["wallet", "status", "claim", "submit"].includes(command)) {
+  const usage = "usage: node agenc-task.mjs wallet | status <task> | claim <task> | submit <task> result.md | auto-accept <task>\n  tasks: " + Object.keys(TASKS).join(", ");
+  if (!["wallet", "status", "claim", "submit", "auto-accept"].includes(command)) {
     console.log(usage);
     process.exit(2);
   }
@@ -216,12 +300,28 @@ async function main() {
     const { value: balance } = await rpc.getBalance(signer.address, { commitment: "confirmed" }).send();
     console.log(`Wallet ${signer.address}: ${sol(balance)}`);
     console.log(`Task "${expected.title}" (${expected.task})`);
-    const { task, problems, open } = await checkTask(readAccount, expected);
+    if ((command === "status" || command === "auto-accept") && (await readAccount(expected.task)) === null) {
+      console.log("The task account is closed: the task is settled. Check your wallet history for the payment.");
+      return;
+    }
+    const checked = await checkTask(readAccount, expected);
+    const { task, open } = checked;
+    // After delivery the claim deadline may pass and the job spec may be closed; that matters only for claim and submit.
+    const problems = command === "status" || command === "auto-accept"
+      ? checked.problems.filter((p) => p !== "deadline has passed" && p !== "the task has no job spec on chain")
+      : checked.problems;
     console.log(`Status: ${TaskStatus[task.status]}, workers ${task.currentWorkers} of ${task.maxWorkers}, deadline ${new Date(Number(task.deadline) * 1000).toISOString()}`);
     if (problems.length) throw new Error(`task does not match: ${problems.join("; ")}`);
     if (command === "status") {
       const agentPda = existsSync(agentIdFile) ? (await findAgentPda({ agentId: hexToBytes(readFileSync(agentIdFile, "utf8").trim()) }))[0] : null;
       console.log(agentPda ? `Agent: ${agentPda}` : "Agent: not registered yet");
+      if (agentPda) console.log(describeDelivery(await readDelivery({ readAccount, task: expected.task, agentPda })));
+      return;
+    }
+    if (command === "auto-accept") {
+      if (!existsSync(agentIdFile)) throw new Error("no agent on this computer; run this on the computer you claimed from");
+      const [agentPda] = await findAgentPda({ agentId: hexToBytes(readFileSync(agentIdFile, "utf8").trim()) });
+      await autoAcceptResult({ client, signer, agentPda, taskData: task, expected, readAccount, confirm });
       return;
     }
     if (command === "claim") {
