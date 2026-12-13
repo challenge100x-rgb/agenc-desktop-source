@@ -13,7 +13,9 @@ const electron = createRequire(import.meta.url)("electron") as string;
  * Find in chat, in the real Transcript with the real stylesheet: Cmd+F on
  * macOS and Ctrl+F elsewhere open the bar, it marks the open chat's matches
  * only, Enter and Shift+Enter move between them with a count, Esc closes it
- * and gives focus back, and the terminal keeps its own Cmd+F.
+ * and gives focus back, and the terminal keeps its own Cmd+F. Only message
+ * text is searched, matches stay inside one paragraph, a match in wide code
+ * is scrolled into view there, and an open dialog keeps Ctrl+F.
  * Set AGENC_CHAT_FIND_CAPTURES=1 to keep screenshots of a long chat.
  */
 it("finds in the open chat with the keyboard alone", async () => {
@@ -41,7 +43,8 @@ it("finds in the open chat with the keyboard alone", async () => {
       let length=30;
       const set=(next=length)=>{
         length=next;
-        const items=Array.from({length},(_,i)=>pair(i)).flat();
+        const items=[...Array.from({length},(_,i)=>pair(i)).flat(),
+          {kind:'assistant',id:'assistant-edges',text:'The tide reached the quay\n\nside streets stayed dry.\n\n\x60\x60\x60text\n'+'x'.repeat(400)+' farpoint\n\x60\x60\x60'}];
         flushSync(()=>root.render(<div className="app"><main className="main"><div className="main-column"><div className="work-row"><div className="panel">
           <Transcript items={items} streaming={false} sessionKey="chat-find-fixture" findInChat/>
           <div className="composer"><div className="composer-inner"><textarea className="fixture-composer" rows="2" defaultValue="harbor in the composer is not the chat"/></div></div>
@@ -62,10 +65,14 @@ it("finds in the open chat with the keyboard alone", async () => {
           currentInView:box?box.top>=view.top&&box.bottom<=view.bottom:null,errors:[...errors],keys:[...keys]};
       };
       const focus=selector=>document.querySelector(selector).focus();
+      // A button inside an answer: its label is not message text.
+      const button=()=>{const b=document.createElement('button');b.className='fixture-button';b.textContent='harbor action';document.querySelector('.msg-assistant .md').append(b);};
+      const dialog=on=>{if(on){const d=document.createElement('div');d.className='fixture-dialog';d.setAttribute('role','dialog');d.setAttribute('aria-modal','true');d.textContent='Settings';d.style.cssText='position:fixed;left:10px;top:10px;width:80px;height:40px';document.body.append(d);}else document.querySelector('.fixture-dialog')?.remove();};
+      const codeScroll=()=>{const pre=[...document.querySelectorAll('.md pre')].at(-1);return pre?pre.scrollLeft:-1;};
       const platform=name=>{window.agenc.platform=name;set();};
       const theme=dark=>document.documentElement.classList.toggle('theme-dark',dark);
       watch();set();
-      window.fixture={set,state,focus,platform,theme};
+      window.fixture={set,state,focus,platform,theme,button,dialog,codeScroll};
     `, resolveDir: repo, loader: "jsx", sourcefile: "chat-find-fixture.jsx" },
       bundle: true, platform: "browser", format: "iife", outfile: join(directory, "renderer.js"), logLevel: "silent",
       loader: { ".woff2": "dataurl", ".woff": "dataurl", ".ttf": "dataurl", ".svg": "dataurl", ".png": "dataurl" } });
@@ -98,7 +105,15 @@ it("finds in the open chat with the keyboard alone", async () => {
           await js('window.fixture.set(42);');steps.grown=await state();
           win.webContents.insertText('zzz');steps.none=await state();
           await shot('find-dark-no-results');
+          await js('window.fixture.button();');
+          await js('document.querySelector(".chat-find-input").select();');win.webContents.insertText('harbor');steps.withButton=await state();
+          await js('document.querySelector(".chat-find-input").select();');win.webContents.insertText('quayside');steps.acrossParagraphs=await state();
+          await js('document.querySelector(".chat-find-input").select();');win.webContents.insertText('farpoint');steps.wideCode=await state();
+          steps.wideCode.codeScroll=await js('return window.fixture.codeScroll();');
           key('Escape');steps.closed=await state();
+          await js('window.fixture.dialog(true);window.fixture.focus(".fixture-composer");');
+          key('F',['control']);steps.underDialog=await state();
+          await js('window.fixture.dialog(false);');
           await js('window.fixture.focus(".fixture-terminal");');
           key('F',['control']);steps.terminal=await state();
           await js('window.fixture.platform("darwin");window.fixture.focus(".fixture-composer");');
@@ -136,8 +151,17 @@ it("finds in the open chat with the keyboard alone", async () => {
     // The chat grows while the bar is open: the count follows, the place stays.
     expect(steps.grown, context).toMatchObject({ count: "11 of 15", marks: 15 });
     expect(steps.none, context).toMatchObject({ count: "No results", marks: 0 });
+    // Only message text counts: a button's label inside an answer is not a match.
+    expect(steps.withButton, context).toMatchObject({ count: "1 of 15", marks: 15 });
+    // A match never runs from the end of one paragraph into the next.
+    expect(steps.acrossParagraphs, context).toMatchObject({ count: "No results", marks: 0 });
+    // A match at the far end of a wide code block is scrolled into view inside the block too.
+    expect(steps.wideCode, context).toMatchObject({ count: "1 of 1", currentInView: true });
+    expect(steps.wideCode.codeScroll, context).toBeGreaterThan(0);
     // Esc closes the bar, clears the marks and hands focus back.
     expect(steps.closed, context).toMatchObject({ open: false, marks: 0, focus: "fixture-composer" });
+    // An open dialog keeps Ctrl+F: Find does not open behind it.
+    expect(steps.underDialog, context).toMatchObject({ open: false });
     // The terminal keeps its own Ctrl+F.
     expect(steps.terminal, context).toMatchObject({ open: false });
     expect(steps.terminal.keys.at(-1), context).toMatchObject({ prevented: false, ctrl: true });
