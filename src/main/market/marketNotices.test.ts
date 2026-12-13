@@ -480,7 +480,8 @@ describe("warnings before a delivery's review time ends", () => {
     later.at(DUE - HOUR / 2);
     const two = createMarketNotifier(later.deps);
     await two.catchUp();
-    expect(titles(later.show)).toEqual(["1 hour left to review a delivery"]);
+    expect(titles(later.show)).toEqual(["30 minutes left to review a delivery"]);
+    expect(later.show.mock.calls[0]![1]).toBe("If nobody answers, it is accepted and paid by itself in 30 minutes. Open the job in Market.");
     two.dispose();
     const again = setup({ file: first.historyFile });
     again.at(DUE - HOUR / 4);
@@ -488,6 +489,21 @@ describe("warnings before a delivery's review time ends", () => {
     await three.catchUp();
     expect(again.show).not.toHaveBeenCalled();
     three.dispose();
+  });
+
+  it("gives a delivery first seen inside the 12 hours one notification, not two", async () => {
+    const t = setup();
+    t.at(DUE - 5 * HOUR);
+    const notifier = createMarketNotifier(t.deps);
+    await notifier.catchUp();
+    await notifier.catchUp();
+    expect(titles(t.show)).toEqual(["5 hours left to review a delivery"]);
+    t.show.mock.calls[0]![2]();
+    expect(t.open).toHaveBeenCalledWith({ jobId: "job_review", role: "buying" });
+    t.at(DUE - HOUR);
+    await notifier.catchUp();
+    expect(titles(t.show)).toEqual(["5 hours left to review a delivery", "1 hour left to review a delivery"]);
+    notifier.dispose();
   });
 
   it("says nothing of a missed warning once the review time is over", async () => {
@@ -520,7 +536,7 @@ describe("warnings before a delivery's review time ends", () => {
     t.at(DUE - HOUR / 2);
     stage = "soon";
     await notifier.catchUp();
-    expect(titles(t.show)).toEqual(["Review a delivery", "1 hour left to review a delivery"]);
+    expect(titles(t.show)).toEqual(["Review a delivery", "30 minutes left to review a delivery"]);
     notifier.dispose();
   });
 
@@ -531,11 +547,11 @@ describe("warnings before a delivery's review time ends", () => {
     const notifier = createMarketNotifier(t.deps);
     t.at(DUE - 2 * HOUR);
     await notifier.catchUp();
-    expect(titles(t.show)).toContain("12 hours left to review a delivery");
+    expect(titles(t.show)).toEqual(["2 hours left to review a delivery"]);
     due = DUE + 48 * HOUR;
     t.at(due - 3 * HOUR);
     await notifier.catchUp();
-    expect(titles(t.show).filter((title) => title === "12 hours left to review a delivery")).toHaveLength(2);
+    expect(titles(t.show)).toEqual(["2 hours left to review a delivery", "3 hours left to review a delivery"]);
     present = false;
     await notifier.catchUp();
     const kept = JSON.parse(readFileSync(t.historyFile, "utf8")) as string[];

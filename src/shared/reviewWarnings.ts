@@ -42,10 +42,22 @@ export function reviewTimeLeft(dueAt: number, nowMs: number): { readonly text: s
   return { text: `Review time left: ${plainDuration(left)}`, warn: left < REVIEW_WARN_EARLY_MS };
 }
 
-/** The desktop notification for a warning. The job's title is left out: a notification is no place for it. */
+/**
+ * The desktop notification for a warning. The job's title is left out: a notification is no place for it.
+ * The title says the time that is really left: a warning shown late (the app was closed at the mark, or
+ * first saw the delivery after it) names the hours or minutes left, not the mark it stands for.
+ */
 export function reviewWarningNotice(mark: ReviewWarningMark, dueAt: number, nowMs: number): { readonly title: string; readonly body: string } {
+  const left = Math.max(0, dueAt - nowMs);
+  const markMs = mark === "1h" ? REVIEW_WARN_LATE_MS : REVIEW_WARN_EARLY_MS;
+  // A timer can fire a little after the mark: up to 5 minutes late it still reads as the mark.
+  const onTime = left >= markMs - 5 * 60_000;
+  const hours = Math.floor(left / 3_600_000);
+  const shown = onTime ? (mark === "1h" ? "1 hour" : "12 hours")
+    : hours >= 1 ? `${hours} hour${hours === 1 ? "" : "s"}`
+    : plainDuration(left);
   return {
-    title: mark === "1h" ? "1 hour left to review a delivery" : "12 hours left to review a delivery",
-    body: `If nobody answers, it is accepted and paid by itself in ${plainDuration(Math.max(0, dueAt - nowMs))}. Open the job in Market.`,
+    title: `${shown[0]!.toUpperCase()}${shown.slice(1)} left to review a delivery`,
+    body: `If nobody answers, it is accepted and paid by itself in ${plainDuration(left)}. Open the job in Market.`,
   };
 }

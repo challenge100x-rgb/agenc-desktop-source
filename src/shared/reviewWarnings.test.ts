@@ -41,4 +41,15 @@ describe("review warnings", () => {
     });
     expect(reviewWarningNotice("1h", NOW + 59 * 60_000, NOW).title).toBe("1 hour left to review a delivery");
   });
+
+  it("names the time really left when a warning comes late", () => {
+    // The app opens 30 minutes before the end: the title and the text both say 30 minutes.
+    expect(reviewWarningNotice("1h", NOW + 30 * 60_000, NOW)).toEqual({
+      title: "30 minutes left to review a delivery",
+      body: "If nobody answers, it is accepted and paid by itself in 30 minutes. Open the job in Market.",
+    });
+    expect(reviewWarningNotice("12h", NOW + 5 * HOUR + 20 * 60_000, NOW).title).toBe("5 hours left to review a delivery");
+    expect(reviewWarningNotice("12h", NOW + HOUR + 10 * 60_000, NOW).title).toBe("1 hour left to review a delivery");
+    expect(reviewWarningNotice("1h", NOW + 20_000, NOW).title).toBe("Less than a minute left to review a delivery");
+  });
 });

@@ -352,6 +352,7 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
           else if (row.dueAt > clock) next = Math.min(next, row.dueAt);
         }
         const reviewRow = warnings && row.event === "review" && row.dueAt !== null;
+        let warnedNow = false;
         if (reviewRow) {
           // A delivery to review: one warning with 12 hours left and one with 1 hour left. When the app was
           // closed at that time, the warning comes once at the next start, while review time remains; when
@@ -367,6 +368,7 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
             warned.add(key(mark));
             if (mark === "1h") warned.add(key("12h"));
             dirty = true;
+            warnedNow = true;
             const notice = reviewWarningNotice(mark, dueAt, clock);
             notifications.push(() => deps.port?.show(notice.title, notice.body, () => deps.openMarket({jobId:row.jobId,role:row.role})));
           }
@@ -375,7 +377,8 @@ export function createMarketNotifier(deps: MarketNotifierDeps) {
         announced.set(row.id,ranks[row.stage]);
         dirty = true;
         // With the review warnings on, they say how long is left; the wallet's own "soon" would say it twice.
-        if (reviewRow && row.stage === "soon") continue;
+        // A delivery first seen inside the 12 hours gets the warning alone, not a "Review a delivery" beside it.
+        if (reviewRow && (row.stage === "soon" || warnedNow)) continue;
         const body = row.event === "unreadable"
           ? unreadableNoticeBody(row.dueAt, clock) :
           row.dueAt === null ? "Open the job in Market." :
