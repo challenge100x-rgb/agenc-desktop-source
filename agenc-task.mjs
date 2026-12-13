@@ -7,7 +7,7 @@
 //   node agenc-task.mjs auto-accept cmdk       after the buyer's review time ends with no answer,
 //                                              accept your own delivery and collect the reward
 //
-// Task names: findchat, cmdk, limit (see TASKS below).
+// Task names: findchat, cmdk, limit, review (see TASKS below).
 // Every transaction shows what it does and waits for you to type "yes".
 // The wallet file never leaves your computer; nothing here sends it anywhere.
 //
@@ -64,6 +64,14 @@ export const TASKS = {
     rewardLamports: 261622709n,
     jobSpecHashHex: "66ba2c45b591c2a12cb8eca2ee7cbde081d431684721fc96802eab082e9cf68d",
     jobSpecUri: SPECS + "66ba2c45b591c2a12cb8eca2ee7cbde081d431684721fc96802eab082e9cf68d.json",
+  },
+  review: {
+    title: "Warn AgenC Desktop buyers before a delivery's review time ends",
+    task: address("4pk5e1VvC5Ld7gejEEWaBE7JgB3uz3Z5oKWg5GQjTrfy"),
+    creator: CREATOR,
+    rewardLamports: 314788664n,
+    jobSpecHashHex: "15dc4c92ab4ea5572edf0af46cfba6434acbcdb951695967cbb756c119ab9cc7",
+    jobSpecUri: SPECS + "15dc4c92ab4ea5572edf0af46cfba6434acbcdb951695967cbb756c119ab9cc7.json",
   },
 };
 export const TASK = TASKS.findchat.task;
