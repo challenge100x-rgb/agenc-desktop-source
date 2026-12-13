@@ -550,7 +550,37 @@ const QUIT_WAIT_MAX_MS = 30 * 60_000;
 /** AgenC's connection is asked about its limit at most this often. */
 const AGENC_LIMIT_ASK_GAP_MS = 60_000;
 /** How long a failed payment waits for AgenC's connection to say whether its limit is why, before the old words stand. */
-const AGENC_LIMIT_PAYMENT_WAIT_MS = 8_000;
+export const AGENC_LIMIT_PAYMENT_WAIT_MS = 8_000;
+/**
+ * A failed payment asks again after this long, not after the minute reads wait: the limit may have been reached
+ * just after the last answer, and the person should not see the old network words for it. Repeated presses of
+ * Approve still ask at most this often.
+ */
+export const AGENC_LIMIT_PAYMENT_ASK_GAP_MS = 5_000;
+
+/** Whether AgenC's connection may be asked about its limit again: reads wait a minute, a failed payment 5 seconds. */
+export function agencLimitAskDue(askedAt: number, nowMs: number, forPayment: boolean): boolean {
+  return nowMs - askedAt >= (forPayment ? AGENC_LIMIT_PAYMENT_ASK_GAP_MS : AGENC_LIMIT_ASK_GAP_MS);
+}
+
+/**
+ * When the limit ends for a failed payment: what is known already, or the answer to the question `ask` starts,
+ * waited for at most `waitMs`. 0 when the limit is not why or no answer came in time.
+ */
+export async function agencLimitForPayment(
+  known: () => number,
+  ask: () => Promise<unknown> | null,
+  waitMs: number = AGENC_LIMIT_PAYMENT_WAIT_MS,
+): Promise<number> {
+  if (known() > 0) return known();
+  const asking = ask();
+  if (asking !== null) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([asking.catch(() => undefined), new Promise<void>((done) => { timer = setTimeout(done, waitMs); timer.unref?.(); })]);
+    clearTimeout(timer);
+  }
+  return known();
+}
 
 /**
  * A yes on a payment (`approvals.decide`) that failed for the network, while real money runs on AgenC's connection:
@@ -1492,10 +1522,10 @@ export class MarketHost {
    * Market asks directly: when real money starts on it, and whenever a read
    * through it failed.
    */
-  #askAgencLimit(): void {
+  #askAgencLimit(forPayment = false): void {
     const ask = this.#deps.ownConnection?.agencLimitReached;
     if (ask === undefined || this.#agencAsking !== null || !this.#onAgencConnection()) return;
-    if (Date.now() - this.#agencAskedAt < AGENC_LIMIT_ASK_GAP_MS) return;
+    if (!agencLimitAskDue(this.#agencAskedAt, Date.now(), forPayment)) return;
     this.#agencAskedAt = Date.now();
     // A read that failed may be a 429: read the server's policy again soon.
     this.#deps.clientPolicy?.noteLimited();
@@ -1513,19 +1543,17 @@ export class MarketHost {
 
   /**
    * When today's limit on AgenC's connection ends, or 0 when it is not reached or no answer came in time: what is
-   * known already, or the answer to the question `#askAgencLimit` asks (at most once a minute, as for reads).
+   * known already, or the answer to the question `#askAgencLimit` asks (for a payment, at most every 5 seconds).
    */
   async #agencLimitNow(): Promise<number> {
-    if (!this.#agencLimited()) {
-      this.#askAgencLimit();
-      const asking = this.#agencAsking;
-      if (asking !== null) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([asking, new Promise<void>((done) => { timer = setTimeout(done, AGENC_LIMIT_PAYMENT_WAIT_MS); timer.unref?.(); })]);
-        clearTimeout(timer);
-      }
-    }
-    return this.#agencLimited() ? this.#agencLimitUntil : 0;
+    return agencLimitForPayment(
+      () => (this.#agencLimited() ? this.#agencLimitUntil : 0),
+      () => {
+        // A payment asks again sooner than reads do: the answer kept from up to a minute ago may be out of date.
+        this.#askAgencLimit(true);
+        return this.#agencAsking;
+      },
+    );
   }
 
   #setAgencLimit(until: number): void {

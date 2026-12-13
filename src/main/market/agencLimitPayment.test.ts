@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { AGENC_LIMIT_LINE, agencLimitEndsLine, agencLimitRefusal, type MarketCallResult } from "../../shared/market.js";
-import { withAgencLimit } from "./marketHost.js";
+import { AGENC_LIMIT_PAYMENT_WAIT_MS, agencLimitAskDue, agencLimitForPayment, withAgencLimit } from "./marketHost.js";
 
 const NOW = Date.UTC(2026, 11, 12, 16, 0, 0);
 const UNTIL = Date.UTC(2026, 11, 13, 0, 0, 0);
@@ -74,5 +74,46 @@ describe("when the limit ends, in the person's own time", () => {
     const line = agencLimitEndsLine(UNTIL, NOW, "en-US");
     expect(line).toContain(time(UNTIL));
     expect(line).not.toMatch(/SOL|lamport|rpc/i);
+  });
+});
+
+describe("how long a failed payment waits for the limit's answer", () => {
+  it("gives up after 8 seconds and keeps the old words when no answer comes", async () => {
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const result = agencLimitForPayment(() => 0, () => new Promise<void>(() => {})).then((until) => { settled = true; return until; });
+      await vi.advanceTimersByTimeAsync(AGENC_LIMIT_PAYMENT_WAIT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toBe(0);
+      expect(AGENC_LIMIT_PAYMENT_WAIT_MS).toBe(8_000);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("takes an answer that comes in time, and does not wait the 8 seconds for it", async () => {
+    vi.useFakeTimers();
+    try {
+      let until = 0;
+      const ask = () => new Promise<void>((done) => setTimeout(() => { until = UNTIL; done(); }, 2_000));
+      const result = agencLimitForPayment(() => until, ask);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await result).toBe(UNTIL);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("asks nothing when the limit is known already, and keeps the old words when the question fails", async () => {
+    const ask = vi.fn(() => null);
+    expect(await agencLimitForPayment(() => UNTIL, ask)).toBe(UNTIL);
+    expect(ask).not.toHaveBeenCalled();
+    expect(await agencLimitForPayment(() => 0, () => Promise.reject(new Error("no answer")))).toBe(0);
+  });
+
+  it("asks again for a payment 5 seconds after the last answer, not after the minute reads wait", () => {
+    // The limit was not reached 10 seconds ago; a payment fails now. Reads would wait the minute, the payment asks.
+    expect(agencLimitAskDue(NOW - 10_000, NOW, false)).toBe(false);
+    expect(agencLimitAskDue(NOW - 10_000, NOW, true)).toBe(true);
+    expect(agencLimitAskDue(NOW - 4_000, NOW, true)).toBe(false);
+    expect(agencLimitAskDue(NOW - 60_000, NOW, false)).toBe(true);
   });
 });
