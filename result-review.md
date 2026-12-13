@@ -27,8 +27,13 @@ Branch: https://github.com/challenge100x-rgb/agenc-desktop-source/tree/review-wa
 - `npm run typecheck`: passes.
 - `npm run build`: passes.
 - New tests: 27 of 27 pass (reviewWarnings and marketNotices).
-- `npm test` on 284 test files (all of src/main/market, src/renderer/src/components/market, src/shared, tests/market-*, tests/*settings*): 2 tests fail, `hostLogin.test.ts` "stops every process of the session when it is aborted" and `shellEnv.test.ts` "R17-2". Both fail the same way on main in the same Linux sandbox and do not touch this change. All Settings behaviour tests pass with the new row.
-- The full suite of about 960 files did not finish in my sandbox, so it is not claimed here.
+- `npm test`, full suite: all 965 test files run (in 8 parts, as a non-root user under xvfb on Linux). 9437 tests pass. 4 tests in 5 files fail, and the same 5 files fail the same way on main (origin/main f563fc6) in the same sandbox; none touches this change:
+  - `src/main/market/hostLogin/hostLogin.test.ts`: "stops every process of the session when it is aborted"
+  - `src/main/market/hostLogin/shellEnv.test.ts`: "R17-2" helper holding stdout
+  - `tests/inherited-descriptors.test.ts`: close-on-exec descriptor check
+  - `tests/linux-child-descriptors.test.ts`: fails to load in the sandbox
+  - `tests/desktop-controls-native.test.ts`: needs Core with session-local MCP, not present in the sandbox
+- All Market and Settings tests pass, including the Settings audit, search and surface tests with the new row.
 
 ## Screenshots (browser preview with the built-in Market mock)
 
