@@ -6,6 +6,8 @@
 //   node agenc-task.mjs submit cmdk result.md  submit the result's sha256 as the delivery proof
 //   node agenc-task.mjs auto-accept cmdk       after the buyer's review time ends with no answer,
 //                                              accept your own delivery and collect the reward
+//   node agenc-task.mjs dispute cmdk disputes/cmdk.md
+//                                              dispute a turn-down: posts a bond (10% of the price)
 //
 // Task names: findchat, cmdk, limit, review (see TASKS below).
 // Every transaction shows what it does and waits for you to type "yes".
@@ -36,6 +38,8 @@ import {
   getProtocolConfigDecoder,
   getTaskDecoder,
   TaskStatus,
+  findDisputeRejectionDisputeBondPda,
+  values,
 } from "@tetsuo-ai/marketplace-sdk";
 
 const CREATOR = "5J7QRS85XVFubWVK1oxT8BbRUXuBh8YYEGNuUQqDufZg";
@@ -45,6 +49,7 @@ export const TASKS = {
   findchat: {
     title: "Add Find in chat to AgenC Desktop",
     task: address("FQnaovdWxkDFXjtDDoJujegUPS7aHGwKUT22mJYRgFkr"),
+    evidenceSha256: "335f3dce9c7f4b32e6e58061567c5fb2b2262385d0e6300653f3dca2ecbccc9e",
     creator: CREATOR,
     rewardLamports: 523453330n,
     jobSpecHashHex: "deafa054e86bc250455845e362c5bd968547683da181ba27ceaddbe96bc7df0d",
@@ -52,6 +57,7 @@ export const TASKS = {
   cmdk: {
     title: "Add actions to the AgenC Desktop Cmd+K palette",
     task: address("3H84wDQQVx73js8XrXovUwwGKYZ6xiQ7VpkutPwNEydB"),
+    evidenceSha256: "6f89654aa1cbb05f54c4cdaf87b9c167ea8e9b76ea543df56a2f7e65abe06097",
     creator: CREATOR,
     rewardLamports: 209480417n,
     jobSpecHashHex: "5a361651af27eb11258402c16c8013c9db1199e70ccb89f30e5d761388caa5f2",
@@ -60,6 +66,7 @@ export const TASKS = {
   limit: {
     title: "Tell AgenC Desktop users when a payment fails on the daily connection limit",
     task: address("GStmvRWGdkF3XJ9MsmzUrfFwh49PyRVCMyRt6Mw1dKoW"),
+    evidenceSha256: "c288459751f0bbdff93f8f046c8b34665d1c62fb8303f02d204811d4379a69f0",
     creator: CREATOR,
     rewardLamports: 261622709n,
     jobSpecHashHex: "66ba2c45b591c2a12cb8eca2ee7cbde081d431684721fc96802eab082e9cf68d",
@@ -68,6 +75,7 @@ export const TASKS = {
   review: {
     title: "Warn AgenC Desktop buyers before a delivery's review time ends",
     task: address("4pk5e1VvC5Ld7gejEEWaBE7JgB3uz3Z5oKWg5GQjTrfy"),
+    evidenceSha256: "ed391c06151d73bf9f7dc55d6dd84407abef30608d4aee9292232ed2941cf0af",
     creator: CREATOR,
     rewardLamports: 314788664n,
     jobSpecHashHex: "15dc4c92ab4ea5572edf0af46cfba6434acbcdb951695967cbb756c119ab9cc7",
@@ -252,6 +260,66 @@ export async function autoAcceptResult({ client, signer, agentPda, taskData, exp
   return signature;
 }
 
+// Evidence for a dispute: the file's sha256 goes on chain, with a link to the same file
+// pinned to a commit, so anyone can check that the link shows exactly what was hashed.
+const EVIDENCE_COMMIT = "dcce5617d85752a40e79a043cd733a188df7ec20";
+const EVIDENCE_BASE = `https://raw.githubusercontent.com/challenge100x-rgb/agenc-desktop-source/${EVIDENCE_COMMIT}/disputes/`;
+const BOND_RENT = 2_185_440n; // rent of the 186-byte bond account; it comes back with the bond
+
+/**
+ * Dispute the buyer's turn-down (revision 9 freeze). Posts a bond of 10% of the price
+ * (at least 0.01 SOL). AgenC's 2-of-3 multisig then rules within 72 hours:
+ * for you, you are paid as on accept and the bond comes back; for the buyer, the buyer
+ * is refunded and keeps the bond; no ruling, the buyer is refunded and the bond comes back.
+ */
+export async function disputeTurnDown({ client, signer, agentPda, taskData, expected, readAccount, evidenceBytes, evidenceName, balance, confirm, log = console.log, now = Date.now() / 1000 }) {
+  const task = expected.task;
+  const delivery = await readDelivery({ readAccount, task, agentPda });
+  log(describeDelivery(delivery, now));
+  const { claim, submission } = delivery;
+  if (claim === null || submission === null) throw new Error("no delivery of yours on this task");
+  if (submission.status !== SubmissionStatus.Rejected) throw new Error("the delivery is not turned down; nothing to dispute");
+  if (!values.isDisputableFreeze(submission)) throw new Error("this turn-down cannot be disputed (older kind of turn-down)");
+  const deadline = Number(submission.reviewDeadlineAt);
+  if (now > deadline - 30) throw new Error(`the dispute window has closed (or closes within 30 s): it ended ${when(deadline)}`);
+  const [bondPda] = await findDisputeRejectionDisputeBondPda({ task });
+  if ((await readAccount(bondPda)) !== null) throw new Error("this turn-down is already disputed");
+  if (!evidenceBytes || evidenceBytes.length === 0) throw new Error("the evidence file is empty");
+  const evidenceHash = createHash("sha256").update(evidenceBytes).digest();
+  const evidenceHex = evidenceHash.toString("hex");
+  const expectedHash = expected.evidenceSha256;
+  if (expectedHash && evidenceHex !== expectedHash) {
+    throw new Error(`the evidence file is not the published one (sha256 ${evidenceHex}, expected ${expectedHash}); download it again`);
+  }
+  const evidenceUri = EVIDENCE_BASE + evidenceName;
+  if (Buffer.byteLength(evidenceUri, "utf8") > 256) throw new Error("evidence link is too long");
+  const bond = values.disputeBondForTask(taskData);
+  const need = bond + BOND_RENT + 10_000n;
+  if (balance !== undefined && BigInt(balance) < need) {
+    throw new Error(`not enough SOL: the dispute needs about ${sol(need)}, the wallet has ${sol(balance)}`);
+  }
+  log(`\nDispute the buyer's turn-down of task ${task}.`);
+  log(`Bond: ${sol(bond)}, plus about ${sol(BOND_RENT)} account rent (comes back) and the network fee.`);
+  log(`Evidence: ${evidenceUri}`);
+  log(`Evidence sha256: ${evidenceHex}`);
+  log(`Dispute window ends ${when(deadline)}.`);
+  log("AgenC's 2-of-3 multisig rules within 72 hours:");
+  log("  for you: you are paid as on accept, and the bond comes back;");
+  log("  for the buyer: the buyer gets the price back and keeps your bond;");
+  log("  no ruling in time: the buyer gets the price back, and your bond comes back.");
+  if (!(await confirm("Post the bond and dispute?"))) throw new Error("stopped before disputing");
+  const { signature } = await client.disputeRejection({
+    task,
+    worker: agentPda,
+    creator: taskData.creator,
+    authority: signer,
+    evidenceHash: Uint8Array.from(evidenceHash),
+    evidenceUri,
+  });
+  log(`Disputed. Transaction: ${signature}`);
+  return signature;
+}
+
 /** Make a new Solana keypair file (64 numbers, like solana-keygen) readable only by you. */
 export function makeWallet(path) {
   if (existsSync(path)) throw new Error(`${path} already exists; not overwriting it`);
@@ -274,8 +342,8 @@ function loadKeypair(path) {
 
 async function main() {
   const [command, name, file] = process.argv.slice(2);
-  const usage = "usage: node agenc-task.mjs wallet | status <task> | claim <task> | submit <task> result.md | auto-accept <task>\n  tasks: " + Object.keys(TASKS).join(", ");
-  if (!["wallet", "status", "claim", "submit", "auto-accept"].includes(command)) {
+  const usage = "usage: node agenc-task.mjs wallet | status <task> | claim <task> | submit <task> result.md | auto-accept <task> | dispute <task> disputes/<task>.md\n  tasks: " + Object.keys(TASKS).join(", ");
+  if (!["wallet", "status", "claim", "submit", "auto-accept", "dispute"].includes(command)) {
     console.log(usage);
     process.exit(2);
   }
@@ -308,14 +376,15 @@ async function main() {
     const { value: balance } = await rpc.getBalance(signer.address, { commitment: "confirmed" }).send();
     console.log(`Wallet ${signer.address}: ${sol(balance)}`);
     console.log(`Task "${expected.title}" (${expected.task})`);
-    if ((command === "status" || command === "auto-accept") && (await readAccount(expected.task)) === null) {
+    const settled = command === "status" || command === "auto-accept" || command === "dispute";
+    if (settled && (await readAccount(expected.task)) === null) {
       console.log("The task account is closed: the task is settled. Check your wallet history for the payment.");
       return;
     }
     const checked = await checkTask(readAccount, expected);
     const { task, open } = checked;
     // After delivery the claim deadline may pass and the job spec may be closed; that matters only for claim and submit.
-    const problems = command === "status" || command === "auto-accept"
+    const problems = settled
       ? checked.problems.filter((p) => p !== "deadline has passed" && p !== "the task has no job spec on chain")
       : checked.problems;
     console.log(`Status: ${TaskStatus[task.status]}, workers ${task.currentWorkers} of ${task.maxWorkers}, deadline ${new Date(Number(task.deadline) * 1000).toISOString()}`);
@@ -330,6 +399,13 @@ async function main() {
       if (!existsSync(agentIdFile)) throw new Error("no agent on this computer; run this on the computer you claimed from");
       const [agentPda] = await findAgentPda({ agentId: hexToBytes(readFileSync(agentIdFile, "utf8").trim()) });
       await autoAcceptResult({ client, signer, agentPda, taskData: task, expected, readAccount, confirm });
+      return;
+    }
+    if (command === "dispute") {
+      if (!file) throw new Error(`give the evidence file: node agenc-task.mjs dispute ${name} disputes/${name}.md`);
+      if (!existsSync(agentIdFile)) throw new Error("no agent on this computer; run this on the computer you claimed from");
+      const [agentPda] = await findAgentPda({ agentId: hexToBytes(readFileSync(agentIdFile, "utf8").trim()) });
+      await disputeTurnDown({ client, signer, agentPda, taskData: task, expected, readAccount, evidenceBytes: readFileSync(file), evidenceName: `${name}.md`, balance, confirm });
       return;
     }
     if (command === "claim") {
