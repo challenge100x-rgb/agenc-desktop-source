@@ -4,14 +4,14 @@
 //   node agenc-task.mjs status cmdk            read-only: wallet, balance, agent, task
 //   node agenc-task.mjs claim cmdk             register the agent if needed, then claim the task
 //   node agenc-task.mjs submit cmdk result.md  submit the result's sha256 as the delivery proof
-//                                              (for "sidebar": first uploads result.md to AgenC's
+//                                              (for USDC tasks: first uploads result.md to AgenC's
 //                                              delivery store, where the buyer reads it)
 //   node agenc-task.mjs auto-accept cmdk       after the buyer's review time ends with no answer,
 //                                              accept your own delivery and collect the reward
 //   node agenc-task.mjs dispute cmdk disputes/cmdk.md
 //                                              dispute a turn-down: posts a bond (10% of the price)
 //
-// Task names: findchat, cmdk, limit, review, sidebar (see TASKS below).
+// Task names: findchat, cmdk, limit, review, sidebar, reset, copymarket, announce, times, scroll, fold (see TASKS below).
 // Every transaction shows what it does and waits for you to type "yes".
 // The wallet file never leaves your computer; nothing here sends it anywhere.
 //
@@ -101,6 +101,66 @@ export const TASKS = {
     rewardAmount: 5_000_000n, // 5 USDC (6 decimals)
     jobSpecHashHex: "fe7bb8c9d8b301d194799edb3110d803f13f2e29ee5fc3f60538c1121c167ceb",
     jobSpecUri: SPECS + "fe7bb8c9d8b301d194799edb3110d803f13f2e29ee5fc3f60538c1121c167ceb.json",
+    uploadResult: true,
+  },
+  reset: {
+    title: "Reset Appearance settings to defaults",
+    task: address("2kzRbiabeWJe6yVJHwxJuLLgAy8NCCfyXjDFznQWjSqf"),
+    creator: "Fdi8nT6A9TN46Po5csi9TGGzuwFMdQpVGBik4YD8Hkvn",
+    rewardMint: USDC_MINT,
+    rewardAmount: 3_000_000n, // 3 USDC (6 decimals)
+    jobSpecHashHex: "e74edab73a8a3e179e48974e9b559cc3def6d1fa4dd079c9f29cb5fc24661774",
+    jobSpecUri: SPECS + "e74edab73a8a3e179e48974e9b559cc3def6d1fa4dd079c9f29cb5fc24661774.json",
+    uploadResult: true,
+  },
+  copymarket: {
+    title: "Copy buttons for task addresses in Market",
+    task: address("HMsCVWieftuH9f8i3zer4ibdMT3HZBiErsgdgXPLWe95"),
+    creator: "5J7QRS85XVFubWVK1oxT8BbRUXuBh8YYEGNuUQqDufZg",
+    rewardMint: USDC_MINT,
+    rewardAmount: 1_000_000n, // 1 USDC (6 decimals)
+    jobSpecHashHex: "e3184a3dd0ba74cb4989c674645e39e8a42c4a45109be525f855684bafa3550e",
+    jobSpecUri: SPECS + "e3184a3dd0ba74cb4989c674645e39e8a42c4a45109be525f855684bafa3550e.json",
+    uploadResult: true,
+  },
+  announce: {
+    title: "Screen readers hear Copied after a copy",
+    task: address("6QACMXWy8eeZrq72CRsBMv9BH8jHda9SSnump2rFuAGF"),
+    creator: "Fdi8nT6A9TN46Po5csi9TGGzuwFMdQpVGBik4YD8Hkvn",
+    rewardMint: USDC_MINT,
+    rewardAmount: 3_000_000n, // 3 USDC (6 decimals)
+    jobSpecHashHex: "22d44bd65df157594ddb5055dfb41ece7012f9d0356c9809afd2c06dfcb4ac3f",
+    jobSpecUri: SPECS + "22d44bd65df157594ddb5055dfb41ece7012f9d0356c9809afd2c06dfcb4ac3f.json",
+    uploadResult: true,
+  },
+  times: {
+    title: "Option to show the time of every message",
+    task: address("DXDuEgHQsM5Pv4N7tPtssYogUEpW9AqrL9JwLiCZVL2L"),
+    creator: "Fdi8nT6A9TN46Po5csi9TGGzuwFMdQpVGBik4YD8Hkvn",
+    rewardMint: USDC_MINT,
+    rewardAmount: 3_000_000n, // 3 USDC (6 decimals)
+    jobSpecHashHex: "e8cf0b0eec2a5f0ddc98ca06a17fe6dc5290efd1476f8f926a35522c834bc639",
+    jobSpecUri: SPECS + "e8cf0b0eec2a5f0ddc98ca06a17fe6dc5290efd1476f8f926a35522c834bc639.json",
+    uploadResult: true,
+  },
+  scroll: {
+    title: "Chats reopen where you stopped reading",
+    task: address("GNcbdqxRUzyCNzyQNzRz8uhjUMXyNQDYUC4tbHpXRisx"),
+    creator: "5J7QRS85XVFubWVK1oxT8BbRUXuBh8YYEGNuUQqDufZg",
+    rewardMint: USDC_MINT,
+    rewardAmount: 3_000_000n, // 3 USDC (6 decimals)
+    jobSpecHashHex: "66e82708cf1d12d1f777232f0eec3be8b25c220c4f67cf00344e2731cabb606f",
+    jobSpecUri: SPECS + "66e82708cf1d12d1f777232f0eec3be8b25c220c4f67cf00344e2731cabb606f.json",
+    uploadResult: true,
+  },
+  fold: {
+    title: "Long code blocks fold in chat answers",
+    task: address("2cKxcTZLdXVx8QEyw5rCBkfTXwPatCWcNqFMuZo1J29W"),
+    creator: "5J7QRS85XVFubWVK1oxT8BbRUXuBh8YYEGNuUQqDufZg",
+    rewardMint: USDC_MINT,
+    rewardAmount: 3_000_000n, // 3 USDC (6 decimals)
+    jobSpecHashHex: "26e56769525cbfc45c7f91f2895be745e927fc16703768aaefbe40df9499df7d",
+    jobSpecUri: SPECS + "26e56769525cbfc45c7f91f2895be745e927fc16703768aaefbe40df9499df7d.json",
     uploadResult: true,
   },
 };
