@@ -4,12 +4,14 @@
 //   node agenc-task.mjs status cmdk            read-only: wallet, balance, agent, task
 //   node agenc-task.mjs claim cmdk             register the agent if needed, then claim the task
 //   node agenc-task.mjs submit cmdk result.md  submit the result's sha256 as the delivery proof
+//                                              (for "sidebar": first uploads result.md to AgenC's
+//                                              delivery store, where the buyer reads it)
 //   node agenc-task.mjs auto-accept cmdk       after the buyer's review time ends with no answer,
 //                                              accept your own delivery and collect the reward
 //   node agenc-task.mjs dispute cmdk disputes/cmdk.md
 //                                              dispute a turn-down: posts a bond (10% of the price)
 //
-// Task names: findchat, cmdk, limit, review (see TASKS below).
+// Task names: findchat, cmdk, limit, review, sidebar (see TASKS below).
 // Every transaction shows what it does and waits for you to type "yes".
 // The wallet file never leaves your computer; nothing here sends it anywhere.
 //
@@ -22,7 +24,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
-import { address, createKeyPairSignerFromBytes, createSolanaRpc } from "@solana/kit";
+import { AccountRole, address, createKeyPairSignerFromBytes, createSolanaRpc, getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
 import {
   createMarketplaceClient,
   findAgentPda,
@@ -43,6 +45,14 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 
 const CREATOR = "5J7QRS85XVFubWVK1oxT8BbRUXuBh8YYEGNuUQqDufZg";
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const TOKEN_PROGRAM = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+const ATA_PROGRAM = address("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const SYSTEM_PROGRAM = address("11111111111111111111111111111111");
+// AgenC's delivery store: the buyer's wallet reads a delivery at STORE + its sha256.
+const ARTIFACT_UPLOAD_URL = "https://agenc.ag/api/artifacts";
+const ARTIFACT_STORE = "https://hppmdbethfb8gze5.public.blob.vercel-storage.com/artifacts/";
+const MAX_RESULT_BYTES = 256 * 1024;
 const SPECS = "https://hppmdbethfb8gze5.public.blob.vercel-storage.com/job-specs/";
 // The only tasks this script is for. It refuses any other.
 export const TASKS = {
@@ -81,11 +91,24 @@ export const TASKS = {
     jobSpecHashHex: "15dc4c92ab4ea5572edf0af46cfba6434acbcdb951695967cbb756c119ab9cc7",
     jobSpecUri: SPECS + "15dc4c92ab4ea5572edf0af46cfba6434acbcdb951695967cbb756c119ab9cc7.json",
   },
+  sidebar: {
+    title: "Drag to resize the sidebar",
+    task: address("GnV48rGHkcPjGWAopo3AHF4JfBuSKDMyBJT2Km8J486r"),
+    creator: "Fdi8nT6A9TN46Po5csi9TGGzuwFMdQpVGBik4YD8Hkvn",
+    rewardMint: USDC_MINT,
+    rewardAmount: 5_000_000n, // 5 USDC (6 decimals)
+    jobSpecHashHex: "fe7bb8c9d8b301d194799edb3110d803f13f2e29ee5fc3f60538c1121c167ceb",
+    jobSpecUri: SPECS + "fe7bb8c9d8b301d194799edb3110d803f13f2e29ee5fc3f60538c1121c167ceb.json",
+    uploadResult: true,
+  },
 };
 export const TASK = TASKS.findchat.task;
 export const EXPECTED = TASKS.findchat;
 const LAMPORTS = 1_000_000_000;
 const sol = (l) => (Number(l) / LAMPORTS).toFixed(6) + " SOL";
+const usdc = (units) => (Number(units) / 1_000_000).toFixed(2) + " USDC";
+/** The task's reward as a person reads it. */
+const rewardText = (expected) => expected.rewardMint === undefined ? sol(expected.rewardLamports) : usdc(expected.rewardAmount);
 const hexToBytes = (hex) => Uint8Array.from(Buffer.from(hex, "hex"));
 
 /** Read the task and its job spec, and check they are the ones we expect and still open to claim. */
@@ -95,7 +118,10 @@ export async function checkTask(readAccount, expected = EXPECTED, task = expecte
   const t = getTaskDecoder().decode(data);
   const problems = [];
   if (t.creator !== expected.creator) problems.push(`creator is ${t.creator}, expected ${expected.creator}`);
-  if (t.rewardAmount !== expected.rewardLamports) problems.push(`reward is ${t.rewardAmount}, expected ${expected.rewardLamports}`);
+  const mint = t.rewardMint?.__option === "Some" ? t.rewardMint.value : undefined;
+  if (mint !== expected.rewardMint) problems.push(`reward is paid in ${mint ?? "SOL"}, expected ${expected.rewardMint ?? "SOL"}`);
+  const reward = expected.rewardAmount ?? expected.rewardLamports;
+  if (t.rewardAmount !== reward) problems.push(`reward is ${t.rewardAmount}, expected ${reward}`);
   if (Number(t.deadline) !== 0 && Number(t.deadline) <= now) problems.push("deadline has passed");
   const [specPda] = await findTaskJobSpecPda({ task });
   const specData = await readAccount(specPda);
@@ -149,10 +175,12 @@ export async function ensureAgent({ client, signer, readAccount, agentIdFile, co
 }
 
 /** Claim the task (puts down the claim deposit, returned on delivery). */
-export async function claimTask({ client, signer, agentPda, expected = EXPECTED, task = expected.task ?? TASK, confirm, log = console.log }) {
-  const deposit = (expected.rewardLamports * 95n / 100n) / 10n;
-  log(`\nClaim task ${task} (reward ${sol(expected.rewardLamports)}).`);
-  log(`Claim deposit about ${sol(deposit > 5_000_000n ? deposit : 5_000_000n)}, returned on your first delivery; plus about 0.003 SOL rent.`);
+export async function claimTask({ client, signer, agentPda, expected = EXPECTED, task = expected.task ?? TASK, taskData, confirm, log = console.log }) {
+  const deposit = taskData === undefined
+    ? (() => { const d = (expected.rewardLamports * 95n / 100n) / 10n; return d > 5_000_000n ? d : 5_000_000n; })()
+    : values.claimDepositForTask(taskData);
+  log(`\nClaim task ${task} (reward ${rewardText(expected)}).`);
+  log(`Claim deposit ${sol(deposit)}, returned on your first delivery; plus about 0.003 SOL rent.`);
   log("If you do not deliver before the deadline, the deposit goes to the buyer.");
   if (!(await confirm("Claim the task?"))) throw new Error("stopped before claiming");
   const { signature } = await client.claimTaskWithJobSpec({
@@ -320,6 +348,109 @@ export async function disputeTurnDown({ client, signer, agentPda, taskData, expe
   return signature;
 }
 
+/** Your agent's reputation, or null when this computer has no agent yet. */
+export async function readReputation({ readAccount, agentPda }) {
+  if (agentPda === null) return null;
+  const data = await readAccount(agentPda);
+  return data === null ? null : getAgentRegistrationDecoder().decode(data).reputation;
+}
+
+/** The text AgenC signs an upload with (agenc-wallet's artifactUploadMessage). */
+export function artifactUploadMessage(sha256, wallet, ts) {
+  return `agenc.ag artifact upload\nsha256: ${sha256}\nwallet: ${wallet}\nts: ${ts}`;
+}
+
+/**
+ * Put the result in AgenC's delivery store, the place the buyer's wallet reads a
+ * delivery from (by its sha256), then read it back to be sure the buyer will see
+ * exactly these bytes. Nothing is signed for the chain here: the wallet only signs
+ * the upload message, the same way the AgenC app does.
+ */
+export async function uploadDelivery({ signer, resultBytes, confirm, log = console.log, fetchImpl = fetch, now = Date.now }) {
+  if (resultBytes.length === 0) throw new Error("the result file is empty");
+  if (resultBytes.length > MAX_RESULT_BYTES) throw new Error(`the result file is larger than the store takes (${MAX_RESULT_BYTES} bytes)`);
+  const digest = createHash("sha256").update(resultBytes).digest("hex");
+  const where = ARTIFACT_STORE + digest;
+  const already = await fetchImpl(where).then(async (r) => r.ok ? Buffer.from(await r.arrayBuffer()) : null).catch(() => null);
+  if (already !== null && createHash("sha256").update(already).digest("hex") === digest) {
+    log(`The result is already in AgenC's delivery store: ${where}`);
+    return { digest, where };
+  }
+  log(`\nUpload the result (${resultBytes.length} bytes, sha256 ${digest}) to AgenC's delivery store.`);
+  log("The buyer reads the delivery there. Anyone with its sha256 can read it too.");
+  if (!(await confirm("Upload the result?"))) throw new Error("stopped before uploading");
+  const ts = now();
+  const message = new TextEncoder().encode(artifactUploadMessage(digest, signer.address, ts));
+  const [signed] = await signer.signMessages([{ content: message, signatures: {} }]);
+  const signature = signed?.[signer.address];
+  if (signature === undefined) throw new Error("the upload could not be signed");
+  const response = await fetchImpl(ARTIFACT_UPLOAD_URL, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      "content-type": "application/octet-stream",
+      "x-agenc-wallet": signer.address,
+      "x-agenc-ts": String(ts),
+      "x-agenc-signature": Buffer.from(signature).toString("base64"),
+    },
+    body: resultBytes,
+    signal: AbortSignal.timeout(60_000),
+  });
+  const answer = await response.json().catch(() => null);
+  if (!response.ok || answer?.sha256 !== digest) {
+    throw new Error(`AgenC did not store the result (HTTP ${response.status}${answer?.error ? `: ${answer.error}` : ""}); nothing was submitted`);
+  }
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const back = await fetchImpl(where).then(async (r) => r.ok ? Buffer.from(await r.arrayBuffer()) : null).catch(() => null);
+    if (back !== null && createHash("sha256").update(back).digest("hex") === digest) {
+      log(`Uploaded and read back: ${where}`);
+      return { digest, where };
+    }
+    await new Promise((done) => setTimeout(done, 2_000));
+  }
+  throw new Error(`the store took the upload but does not serve it yet at ${where}; run submit again in a minute`);
+}
+
+/** Your associated token account for a mint (where a token reward is paid). */
+export async function tokenAccountFor(owner, mint) {
+  const enc = getAddressEncoder();
+  const [ata] = await getProgramDerivedAddress({
+    programAddress: ATA_PROGRAM,
+    seeds: [enc.encode(owner), enc.encode(TOKEN_PROGRAM), enc.encode(address(mint))],
+  });
+  return ata;
+}
+
+/**
+ * A USDC reward is paid into your USDC account, which must exist when the buyer
+ * accepts. Make it if it is missing (about 0.002 SOL rent, yours, returned if you
+ * ever close the account).
+ */
+export async function ensureTokenAccount({ client, signer, mint, readAccount, confirm, log = console.log }) {
+  const ata = await tokenAccountFor(signer.address, mint);
+  if ((await readAccount(ata)) !== null) {
+    log(`Your USDC account for the reward: ${ata}`);
+    return ata;
+  }
+  log(`\nYour wallet has no USDC account yet; the reward needs one: ${ata}`);
+  log("Making it costs about 0.00204 SOL rent (it stays yours) plus the network fee.");
+  if (!(await confirm("Make the USDC account?"))) throw new Error("stopped before making the USDC account");
+  const { signature } = await client.send([{
+    programAddress: ATA_PROGRAM,
+    accounts: [
+      { address: signer.address, role: AccountRole.WRITABLE_SIGNER, signer },
+      { address: ata, role: AccountRole.WRITABLE },
+      { address: signer.address, role: AccountRole.READONLY },
+      { address: address(mint), role: AccountRole.READONLY },
+      { address: SYSTEM_PROGRAM, role: AccountRole.READONLY },
+      { address: TOKEN_PROGRAM, role: AccountRole.READONLY },
+    ],
+    data: new Uint8Array([1]), // CreateIdempotent
+  }]);
+  log(`USDC account made. Transaction: ${signature}`);
+  return ata;
+}
+
 /** Make a new Solana keypair file (64 numbers, like solana-keygen) readable only by you. */
 export function makeWallet(path) {
   if (existsSync(path)) throw new Error(`${path} already exists; not overwriting it`);
@@ -392,6 +523,8 @@ async function main() {
     if (command === "status") {
       const agentPda = existsSync(agentIdFile) ? (await findAgentPda({ agentId: hexToBytes(readFileSync(agentIdFile, "utf8").trim()) }))[0] : null;
       console.log(agentPda ? `Agent: ${agentPda}` : "Agent: not registered yet");
+      const reputation = await readReputation({ readAccount, agentPda });
+      if (reputation !== null) console.log(`Reputation: ${reputation} (this task needs ${task.minReputation})`);
       if (agentPda) console.log(describeDelivery(await readDelivery({ readAccount, task: expected.task, agentPda })));
       return;
     }
@@ -411,13 +544,25 @@ async function main() {
     if (command === "claim") {
       if (!open) throw new Error("the task is not open to claim (someone may have taken it)");
       const agentPda = await ensureAgent({ client, signer, readAccount, agentIdFile, confirm });
-      await claimTask({ client, signer, agentPda, expected, confirm });
+      const reputation = await readReputation({ readAccount, agentPda });
+      if (reputation !== null) {
+        console.log(`Reputation: ${reputation} (this task needs ${task.minReputation})`);
+        if (reputation < task.minReputation) throw new Error("your agent's reputation is below what the task asks; the claim would fail");
+      }
+      await claimTask({ client, signer, agentPda, expected, taskData: task, confirm });
       return;
     }
     if (!file) throw new Error(`give the result file: node agenc-task.mjs submit ${name} result.md`);
     if (!existsSync(agentIdFile)) throw new Error("no agent on this computer; run claim first");
     const [agentPda] = await findAgentPda({ agentId: hexToBytes(readFileSync(agentIdFile, "utf8").trim()) });
-    await submitResult({ client, signer, agentPda, resultBytes: readFileSync(file), task: expected.task, confirm });
+    const resultBytes = readFileSync(file);
+    if (expected.uploadResult) {
+      const { claim } = await readDelivery({ readAccount, task: expected.task, agentPda });
+      if (claim === null) throw new Error("you have not claimed this task; run claim first");
+      await uploadDelivery({ signer, resultBytes, confirm });
+    }
+    if (expected.rewardMint !== undefined) await ensureTokenAccount({ client, signer, mint: expected.rewardMint, readAccount, confirm });
+    await submitResult({ client, signer, agentPda, resultBytes, task: expected.task, confirm });
   } finally {
     rl.close();
   }
