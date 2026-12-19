@@ -42,6 +42,8 @@ import {
   TaskStatus,
   findDisputeRejectionDisputeBondPda,
   values,
+  facade,
+  AGENC_COORDINATION_PROGRAM_ADDRESS,
 } from "@tetsuo-ai/marketplace-sdk";
 
 const CREATOR = "5J7QRS85XVFubWVK1oxT8BbRUXuBh8YYEGNuUQqDufZg";
@@ -451,6 +453,94 @@ export async function ensureTokenAccount({ client, signer, mint, readAccount, co
   return ata;
 }
 
+/** Your token balance in base units (0 when the account does not exist). */
+export async function tokenBalance(readAccount, tokenAccount) {
+  const data = await readAccount(tokenAccount);
+  return data === null || data.length < 72 ? 0n : Buffer.from(data).readBigUInt64LE(64);
+}
+
+/**
+ * The token accounts the USDC release (mainnet 2026-12-16) wants in front of the
+ * other extra accounts on a token task's claim and delivery: the task's token
+ * ledger, its escrow, the escrow's USDC account, the mint, the token program and
+ * your USDC account (plus the associated-token program on a claim, which may
+ * create your USDC account). The ledger also says the claim deposit, in USDC.
+ */
+export async function tokenPrefix({ taskData, task, wallet, readAccount }) {
+  if (taskData.rewardMint?.__option !== "Some") throw new Error("not a token task");
+  const mint = taskData.rewardMint.value;
+  const enc = getAddressEncoder();
+  const [ledger] = await getProgramDerivedAddress({
+    programAddress: address(AGENC_COORDINATION_PROGRAM_ADDRESS),
+    seeds: [new TextEncoder().encode("token_ledger"), enc.encode(task)],
+  });
+  const data = await readAccount(ledger);
+  if (data === null || data.length < 120) throw new Error(`the task's token ledger ${ledger} is missing`);
+  const bytes = Buffer.from(data);
+  if (!bytes.subarray(8, 40).equals(Buffer.from(enc.encode(task))) || !bytes.subarray(40, 72).equals(Buffer.from(enc.encode(mint)))) {
+    throw new Error("the task's token ledger does not match the task");
+  }
+  const deposit = bytes.readBigUInt64LE(104);
+  const vault = await tokenAccountFor(taskData.escrow, mint);
+  const mine = await tokenAccountFor(wallet, mint);
+  const accounts = [
+    { address: ledger, role: AccountRole.WRITABLE },
+    { address: taskData.escrow, role: AccountRole.WRITABLE },
+    { address: vault, role: AccountRole.WRITABLE },
+    { address: mint, role: AccountRole.READONLY },
+    { address: TOKEN_PROGRAM, role: AccountRole.READONLY },
+    { address: mine, role: AccountRole.WRITABLE },
+  ];
+  return { accounts, claimAccounts: [...accounts, { address: ATA_PROGRAM, role: AccountRole.READONLY }], deposit, mine, mint };
+}
+
+/** Claim a USDC task: the deposit is 10% of the reward in USDC, taken from your USDC account. */
+export async function claimTokenTask({ client, signer, agentPda, expected, taskData, readAccount, balance, confirm, log = console.log }) {
+  const task = expected.task;
+  const prefix = await tokenPrefix({ taskData, task, wallet: signer.address, readAccount });
+  const have = await tokenBalance(readAccount, prefix.mine);
+  log(`\nClaim task ${task} (reward ${rewardText(expected)}).`);
+  log(`Claim deposit ${usdc(prefix.deposit)}, returned to your USDC account on your first delivery; plus about 0.003 SOL rent.`);
+  log(`Your USDC: ${usdc(have)} in ${prefix.mine}`);
+  if (have < prefix.deposit) {
+    throw new Error(`not enough USDC for the deposit: send at least ${usdc(prefix.deposit - have)} on the Solana network to ${signer.address}, then run claim again`);
+  }
+  if (balance !== undefined && BigInt(balance) < 6_000_000n) throw new Error("keep at least 0.006 SOL in the wallet for rent and fees");
+  log("If you do not deliver before the deadline, the deposit goes to the buyer.");
+  if (!(await confirm("Claim the task?"))) throw new Error("stopped before claiming");
+  const ix = await facade.claimTaskWithJobSpec({
+    task,
+    worker: agentPda,
+    authority: signer,
+    jobSpecHash: hexToBytes(expected.jobSpecHashHex),
+  });
+  const { signature } = await client.send([{ ...ix, accounts: [...ix.accounts, ...prefix.claimAccounts] }]);
+  log(`Claimed. Transaction: ${signature}`);
+  return signature;
+}
+
+/** Submit on a USDC task: same proof as submitResult, with the token accounts the deposit refund needs. */
+export async function submitTokenResult({ client, signer, agentPda, resultBytes, expected, taskData, readAccount, confirm, log = console.log }) {
+  const task = expected.task;
+  const prefix = await tokenPrefix({ taskData, task, wallet: signer.address, readAccount });
+  const hashHex = createHash("sha256").update(resultBytes).digest("hex");
+  log(`\nSubmit the result for task ${task}.`);
+  log(`result sha256: ${hashHex}`);
+  log(`Your claim deposit (${usdc(prefix.deposit)}) comes back to your USDC account.`);
+  log("After this the buyer has 48 hours to review; there is no taking it back.");
+  if (!(await confirm("Submit the result?"))) throw new Error("stopped before submitting");
+  const ix = await facade.submitTaskResult({
+    task,
+    worker: agentPda,
+    authority: signer,
+    proofHash: hexToBytes(hashHex),
+    resultData: new TextEncoder().encode(hashHex),
+  });
+  const { signature } = await client.send([{ ...ix, accounts: [...ix.accounts, ...prefix.accounts] }]);
+  log(`Submitted. Transaction: ${signature}`);
+  return { signature, hashHex };
+}
+
 /** Make a new Solana keypair file (64 numbers, like solana-keygen) readable only by you. */
 export function makeWallet(path) {
   if (existsSync(path)) throw new Error(`${path} already exists; not overwriting it`);
@@ -525,6 +615,10 @@ async function main() {
       console.log(agentPda ? `Agent: ${agentPda}` : "Agent: not registered yet");
       const reputation = await readReputation({ readAccount, agentPda });
       if (reputation !== null) console.log(`Reputation: ${reputation} (this task needs ${task.minReputation})`);
+      if (expected.rewardMint !== undefined) {
+        const prefix = await tokenPrefix({ taskData: task, task: expected.task, wallet: signer.address, readAccount });
+        console.log(`Your USDC: ${usdc(await tokenBalance(readAccount, prefix.mine))}; the claim deposit is ${usdc(prefix.deposit)}`);
+      }
       if (agentPda) console.log(describeDelivery(await readDelivery({ readAccount, task: expected.task, agentPda })));
       return;
     }
@@ -549,7 +643,8 @@ async function main() {
         console.log(`Reputation: ${reputation} (this task needs ${task.minReputation})`);
         if (reputation < task.minReputation) throw new Error("your agent's reputation is below what the task asks; the claim would fail");
       }
-      await claimTask({ client, signer, agentPda, expected, taskData: task, confirm });
+      if (expected.rewardMint !== undefined) await claimTokenTask({ client, signer, agentPda, expected, taskData: task, readAccount, balance, confirm });
+      else await claimTask({ client, signer, agentPda, expected, taskData: task, confirm });
       return;
     }
     if (!file) throw new Error(`give the result file: node agenc-task.mjs submit ${name} result.md`);
@@ -561,8 +656,12 @@ async function main() {
       if (claim === null) throw new Error("you have not claimed this task; run claim first");
       await uploadDelivery({ signer, resultBytes, confirm });
     }
-    if (expected.rewardMint !== undefined) await ensureTokenAccount({ client, signer, mint: expected.rewardMint, readAccount, confirm });
-    await submitResult({ client, signer, agentPda, resultBytes, task: expected.task, confirm });
+    if (expected.rewardMint !== undefined) {
+      await ensureTokenAccount({ client, signer, mint: expected.rewardMint, readAccount, confirm });
+      await submitTokenResult({ client, signer, agentPda, resultBytes, expected, taskData: task, readAccount, confirm });
+    } else {
+      await submitResult({ client, signer, agentPda, resultBytes, task: expected.task, confirm });
+    }
   } finally {
     rl.close();
   }
